@@ -9,6 +9,7 @@ from hdmf.common import MeaningsTable
 from pynwb import NWBHDF5IO, NWBFile
 from pynwb.core import DynamicTable, VectorData
 from pynwb.event import DurationVectorData, EventsTable, TimestampVectorData
+from pynwb.file import LabMetaData
 from pynwb.testing import TestCase, remove_test_file
 from pynwb.testing.mock.file import mock_NWBFile
 
@@ -488,6 +489,15 @@ class TestHedColumnsNeedHedLabMetaData(TestCase):
         """Test that writing a HED column without a HedLabMetaData raises, wherever the column is."""
         for place, nwbfile in self._nwbfiles_with_one_hed_column().items():
             with self.subTest(place=place):
+                with self.assertRaisesRegex(ValueError, "the NWBFile has no HedLabMetaData"):
+                    with NWBHDF5IO(self.path, mode="w") as io:
+                        io.write(nwbfile)
+
+    def test_write_with_plain_lab_metadata_named_hed_schema_raises(self):
+        """Test that a plain LabMetaData named hed_schema does not stand in for a HedLabMetaData."""
+        for place, nwbfile in self._nwbfiles_with_one_hed_column().items():
+            with self.subTest(place=place):
+                nwbfile.add_lab_meta_data(LabMetaData(name="hed_schema"))
                 with self.assertRaisesRegex(ValueError, "the NWBFile has no HedLabMetaData"):
                     with NWBHDF5IO(self.path, mode="w") as io:
                         io.write(nwbfile)
