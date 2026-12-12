@@ -149,9 +149,11 @@ class _HedColumnMap(VectorDataMap):
 
     @docval(*get_docval(VectorDataMap.build))
     def build(self, **kwargs):
+        from .hed_lab_metadata import HedLabMetaData
+
         column = getargs("container", kwargs)
         nwbfile = column.get_ancestor("NWBFile")
-        if nwbfile is not None and "hed_schema" not in nwbfile.lab_meta_data:
+        if nwbfile is not None and not isinstance(nwbfile.lab_meta_data.get("hed_schema"), HedLabMetaData):
             raise ValueError(
                 f"{type(column).__name__} '{column.name}' of table '{column.parent.name}' holds HED annotations, "
                 "but the NWBFile has no HedLabMetaData declaring the HED schema version. Add one with "
