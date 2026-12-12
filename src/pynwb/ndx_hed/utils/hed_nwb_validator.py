@@ -31,7 +31,17 @@ from .hed_nwb_errors import HED_COLUMN_TYPE_INVALID, MEANINGS_VALUE_VECTOR_INVAL
 # ROW_COUNT_KEY ("row_count") is hedtools' key for the number of rows holding a distinct value that an
 # issue reports. It is imported above so that ``from ndx_hed.utils.hed_nwb_validator import ROW_COUNT_KEY``
 # keeps working. Not an "ec_" key: hedtools treats every "ec_" key as an error context.
-__all__ = ["HedNWBValidator", "ROW_COUNT_KEY"]
+__all__ = ["ASSEMBLE_ALL", "ASSEMBLE_EVENTS", "NO_ASSEMBLY", "HedNWBValidator", "ROW_COUNT_KEY"]
+
+# The values of the ``assemble`` argument of validate_table and validate_file: whether each row's HED is
+# joined into one annotation and validated as a whole (with the temporal checks over the rows when the table
+# has an onset column). NO_ASSEMBLY checks each column on its own and is the default; ASSEMBLE_EVENTS joins
+# the rows of a table with an onset column only (an EventsTable, whose rows are events); ASSEMBLE_ALL joins
+# the rows of every table.
+NO_ASSEMBLY = "no_assembly"
+ASSEMBLE_EVENTS = "assemble_events"
+ASSEMBLE_ALL = "assemble_all"
+_ASSEMBLY_MODES = (NO_ASSEMBLY, ASSEMBLE_EVENTS, ASSEMBLE_ALL)
 
 # The value class hedtools assumes for a placeholder whose tag declares none.
 _TEXT_CLASS = "textClass"
@@ -75,7 +85,7 @@ class HedNWBValidator:
     # The table validator
 
     def validate_table(
-        self, table: DynamicTable, error_handler: ErrorHandler | None = None, assemble: bool = True
+        self, table: DynamicTable, error_handler: ErrorHandler | None = None, assemble: str = NO_ASSEMBLY
     ) -> list[dict[str, Any]]:
         """
         Validates the HED annotations of a DynamicTable.
@@ -103,13 +113,15 @@ class HedNWBValidator:
            units and value class of its template's ``#`` tag (rule R7, with the value in place, then the
            basic syntax checks on the substituted tag) and each categorical column's distinct values
            against its levels (``SIDECAR_KEY_MISSING``, a warning); the ``HED`` column, each distinct
-           string once with the basic checks; then the assembly gate. With ``assemble=True`` (the
-           default) the whole table is read into a BIDS dataframe with ``get_bids_dataframe`` and each
+           string once with the basic checks; then the assembly gate. When the table is assembled
+           (``assemble`` is ``ASSEMBLE_ALL``, or ``ASSEMBLE_EVENTS`` and the table has an ``onset``
+           column) the whole table is read into a BIDS dataframe with ``get_bids_dataframe`` and each
            row's HED is assembled from its ``HED`` cell, its categorical HED, and its value templates
-           and validated as a whole, with the temporal checks over the rows when the table has a
-           ``TimestampVectorData`` column (exported as ``onset``). With ``assemble=False`` the table is
-           never converted to a dataframe: the group-level checks run on each distinct ``HED`` string
-           instead, and nothing that needs the other tags of a row or the other rows is checked.
+           and validated as a whole, with the temporal checks over the rows when the table has an
+           ``onset`` column (a ``TimestampVectorData`` named ``timestamp`` is exported as ``onset``).
+           Otherwise (``NO_ASSEMBLY``, the default) the table is never converted to a dataframe: the
+           group-level checks run on each distinct ``HED`` string instead, and nothing that needs the
+           other tags of a row or the other rows is checked.
 
         A HedValueVector whose dtype settles the value class is not read at all: a numeric column passes
         textClass, an integer column passes numericClass and nameClass, and a float column under
@@ -127,14 +139,18 @@ class HedNWBValidator:
                 part of the table whose column it annotates.
             error_handler (ErrorHandler, optional): Collects the issues. A new one that drops warnings
                 is created if None.
-            assemble (bool): Whether to run the assembled (row and temporal) validation. Default True.
+            assemble (str): ``"no_assembly"`` (``NO_ASSEMBLY``, the default) checks each column on its
+                own; ``"assemble_events"`` (``ASSEMBLE_EVENTS``) assembles the rows only if the table has
+                an ``onset`` column; ``"assemble_all"`` (``ASSEMBLE_ALL``) assembles the rows of any table.
 
         Returns:
             list[dict[str, Any]]: The validation issues for the table.
 
         Raises:
-            ValueError: If table is not a DynamicTable, or is a MeaningsTable.
+            ValueError: If table is not a DynamicTable, or is a MeaningsTable, or assemble is not one of the
+                three modes (``True`` and ``False`` included).
         """
+        _check_assembly_mode(assemble)
         if table is None or not isinstance(table, DynamicTable):
             raise ValueError("The provided table is not a valid DynamicTable instance.")
         if isinstance(table, MeaningsTable):
@@ -149,7 +165,7 @@ class HedNWBValidator:
         # leave a stale context on a caller-provided error handler.
         error_handler.push_error_context(ErrorContext.TABLE_NAME, table.name)
         try:
-            return self._validate_table_in_context(table, error_handler, assemble)
+            return self._validate_table_in_context(table, error_handler, _assembles(table, assemble))
         finally:
             error_handler.pop_error_context()
 
@@ -220,7 +236,7 @@ class HedNWBValidator:
     # The file validator
 
     def validate_file(
-        self, nwbfile: NWBFile, error_handler: ErrorHandler | None = None, assemble: bool = True
+        self, nwbfile: NWBFile, error_handler: ErrorHandler | None = None, assemble: str = NO_ASSEMBLY
     ) -> list[dict[str, Any]]:
         """
         Validates the HED annotations of every DynamicTable in an NWB file.
@@ -234,16 +250,20 @@ class HedNWBValidator:
             nwbfile (NWBFile): The NWB file to validate
             error_handler (ErrorHandler, optional): Collects the issues. A new one that drops warnings
                 is created if None.
-            assemble (bool): Passed to ``validate_table``. Default True.
+            assemble (str): Passed to ``validate_table`` for every table: ``"no_assembly"``
+                (``NO_ASSEMBLY``, the default), ``"assemble_events"`` (``ASSEMBLE_EVENTS``: only the tables
+                with an ``onset`` column, such as an EventsTable, are assembled) or ``"assemble_all"``
+                (``ASSEMBLE_ALL``).
 
         Returns:
             list[dict[str, Any]]: The validation issues of all tables in the file
 
         Raises:
-            ValueError: If nwbfile is not a valid NWBFile instance
+            ValueError: If nwbfile is not a valid NWBFile instance, or assemble is not one of the three modes
             HedFileError: If HedLabMetaData is missing or invalid in the NWB file
             HedFileError: If the HED schema version in the NWB file does not match the validator's schema version
         """
+        _check_assembly_mode(assemble)
         if nwbfile is None or not isinstance(nwbfile, NWBFile):
             raise ValueError("The provided nwbfile is not a valid NWBFile instance.")
 
@@ -358,6 +378,30 @@ class HedNWBValidator:
         return issues + self._column_validator.validate_value_column(
             hed_values.name, hed_values.hed, distinct, error_handler, row_offset=0
         )
+
+
+# ----------------------------------------------------------------------------------------------
+# The assembly modes
+
+
+def _check_assembly_mode(assemble: Any) -> None:
+    """Raise ValueError unless assemble is one of the three modes. A bool is refused by name: the
+    argument took True and False before ndx-hed 0.4.0."""
+    if isinstance(assemble, bool) or not isinstance(assemble, str) or assemble not in _ASSEMBLY_MODES:
+        raise ValueError(
+            f"assemble must be one of {', '.join(repr(mode) for mode in _ASSEMBLY_MODES)}, not {assemble!r}"
+        )
+
+
+def _assembles(table: DynamicTable, assemble: str) -> bool:
+    """Return whether the rows of this table are assembled under the mode: always for ASSEMBLE_ALL, never for
+    NO_ASSEMBLY, and for ASSEMBLE_EVENTS only when the table has an onset column by its BIDS name (the test
+    hedtools uses for temporal validation), so a TimestampVectorData named timestamp counts."""
+    if assemble == ASSEMBLE_ALL:
+        return True
+    if assemble == ASSEMBLE_EVENTS:
+        return any(_bids_column_name(table, name) == "onset" for name in table.colnames)
+    return False
 
 
 # ----------------------------------------------------------------------------------------------

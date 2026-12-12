@@ -145,7 +145,7 @@ if not issues:
     print("All HED annotations are valid!")
 ```
 
-`validate_file` validates every `DynamicTable` (except `MeaningsTable`) by assembling each row's full HED annotation (its per-row HED column, its categorical HED from any `MeaningsTable`, and its value templates) and validating with the HED tools. Tables that are time-anchored (have an `onset` column, such as an `EventsTable`) are validated as a timeline, so temporal HED (onset/offset/duration scopes across rows) is checked; other tables are validated per row. A `MeaningsTable` is validated as part of the table whose column it annotates, not on its own.
+`validate_file` validates every `DynamicTable` (except `MeaningsTable`) with the HED tools. By default (`assemble="no_assembly"`) each column's annotations are checked on their own: the per-row HED column, the categorical HED from any `MeaningsTable`, and the value templates. With `assemble="assemble_events"` the tables that are time-anchored (have an `onset` column, such as an `EventsTable`) also have each row's full HED annotation assembled from those columns and validated as a timeline, so temporal HED (onset/offset/duration scopes across rows) is checked; other tables stay column by column, since a row of a trials table may hold several events. `assemble="assemble_all"` assembles the rows of every table. The three values are also exported as `NO_ASSEMBLY`, `ASSEMBLE_EVENTS`, and `ASSEMBLE_ALL` from `ndx_hed.utils.hed_nwb_validator`. A `MeaningsTable` is validated as part of the table whose column it annotates, not on its own.
 
 See [examples/05_hed_validation.py](examples/05_hed_validation.py) for comprehensive validation examples.
 

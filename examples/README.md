@@ -61,7 +61,7 @@ python run_all_examples.py
 **HED validation example**
 
 - Comprehensive demonstration of HED validation capabilities
-- Shows validation at different levels: individual columns (`validate_vector`, `validate_value_vector`), tables (with and without row assembly), events tables, entire files
+- Shows validation at different levels: individual columns (`validate_vector`, `validate_value_vector`), tables (column by column, the default, and with the rows assembled), events tables, entire files
 - Demonstrates custom error handlers (warnings on and off) and issue formatting with hedtools `get_printable_issue_string`
 - Shows the two ndx-hed error codes for HED columns of the wrong type: `HED_COLUMN_TYPE_INVALID` and `MEANINGS_VALUE_VECTOR_INVALID`
 - Includes examples of both valid and invalid HED annotations

@@ -17,7 +17,7 @@ from pynwb.core import DynamicTable, VectorData
 from pynwb.event import EventsTable
 
 from ndx_hed import HedLabMetaData, HedTags, HedValueVector
-from ndx_hed.utils.hed_nwb_validator import HedNWBValidator
+from ndx_hed.utils.hed_nwb_validator import ASSEMBLE_ALL, ASSEMBLE_EVENTS, HedNWBValidator
 
 
 def create_test_data():
@@ -143,7 +143,7 @@ def validate_individual_components(validator, nwbfile):
 
 
 def validate_tables(validator, nwbfile):
-    """Demonstrate table-level validation: assembled by default, cell by cell with assemble=False"""
+    """Demonstrate table-level validation: column by column by default, rows joined with assemble=ASSEMBLE_ALL"""
     print("\n2. Validating complete tables...")
 
     tables = [
@@ -156,7 +156,8 @@ def validate_tables(validator, nwbfile):
     for table_name, description in tables:
         table = nwbfile.acquisition[table_name]
         # validate_table checks the structure, the column metadata (templates, categorical HED, definitions),
-        # the values of each HedValueVector, and then assembles each row's HED and validates it as a whole.
+        # the values of each HedValueVector, and the HED column, each column on its own (the default,
+        # NO_ASSEMBLY).
         issues = validator.validate_table(table)
         print(f"   - {description}: {len(issues)} issues found")
 
@@ -166,14 +167,20 @@ def validate_tables(validator, nwbfile):
             warning_count = len(issues) - error_count
             print(f"     (Errors: {error_count}, Warnings: {warning_count})")
 
-    # Without assembly (what nwbinspector runs): the same checks up to the row assembly, then the HED column
-    # cell by cell. Each distinct annotation is validated once and reported at its first row with the number
-    # of rows that hold it, so a misspelled tag repeated down a column is one issue, not one per row.
+    # Each distinct annotation is validated once and reported at its first row with the number of rows that
+    # hold it, so a misspelled tag repeated down a column is one issue, not one per row.
     invalid_table = nwbfile.acquisition["invalid_events"]
-    issues = validator.validate_table(invalid_table, assemble=False)
-    print(f"   - Invalid table without assembly: {len(issues)} distinct issues")
+    issues = validator.validate_table(invalid_table)
+    print(f"   - Invalid table, column by column: {len(issues)} distinct issues")
     for issue in issues[:2]:
         print(f"     Row {issue.get('ec_row')} ({issue.get('row_count')} rows): {issue.get('message')}")
+
+    # assemble=ASSEMBLE_ALL also joins each row's HED (the HED column, categorical HED, and value templates)
+    # into one annotation and validates it as a whole. An error in a column stops validation before the rows
+    # are joined, so this table reports the same issues; a tag repeated between two columns of a row would be
+    # found only here. ASSEMBLE_EVENTS joins the rows only of a table with an onset column (section 3).
+    issues = validator.validate_table(invalid_table, assemble=ASSEMBLE_ALL)
+    print(f"   - Invalid table, rows joined: {len(issues)} issues")
 
 
 def validate_events_table(validator):
@@ -195,9 +202,10 @@ def validate_events_table(validator):
     for event in events:
         events_table.add_row(event)
 
-    # An EventsTable is validated with validate_table like any other table; its timestamp column makes
-    # it a timeline, so HED's temporal constructs are checked across rows as well.
-    issues = validator.validate_table(events_table)
+    # An EventsTable is validated with validate_table like any other table. Its timestamp column is the BIDS
+    # onset column, so with assemble=ASSEMBLE_EVENTS its rows are joined and HED's temporal constructs are
+    # checked across rows as well.
+    issues = validator.validate_table(events_table, assemble=ASSEMBLE_EVENTS)
     print(f"   - EventsTable: {len(issues)} issues found")
 
     if issues:
@@ -212,8 +220,9 @@ def validate_entire_file(validator, nwbfile):
     """Demonstrate file-level validation"""
     print("\n4. Validating entire NWB file...")
 
-    # Validate the entire file
-    all_issues = validator.validate_file(nwbfile)
+    # Validate the entire file. ASSEMBLE_EVENTS joins the rows of the tables with an onset column, whose rows
+    # are events, and checks every other table column by column.
+    all_issues = validator.validate_file(nwbfile, assemble=ASSEMBLE_EVENTS)
 
     print(f"   - Total issues found: {len(all_issues)}")
 

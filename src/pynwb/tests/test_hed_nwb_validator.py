@@ -17,7 +17,7 @@ from pynwb.event import EventsTable, TimestampVectorData
 from ndx_hed import HedDurationVector, HedLabMetaData, HedTags, HedValueVector
 from ndx_hed.utils import hed_nwb_validator
 from ndx_hed.utils.bids2nwb import get_events_table
-from ndx_hed.utils.hed_nwb_validator import HedNWBValidator
+from ndx_hed.utils.hed_nwb_validator import ASSEMBLE_ALL, ASSEMBLE_EVENTS, NO_ASSEMBLY, HedNWBValidator
 
 
 class TestHedNWBValidatorInit(unittest.TestCase):
@@ -274,19 +274,22 @@ class TestValidateTable(unittest.TestCase):
         events_df = pd.DataFrame({"onset": [1.0, 2.0], "HED": ["(Def/Blink, Offset)", "Sensory-event"]})
         events = get_events_table("events", "Events", events_df, {"categorical": {}, "value": {}})
 
-        assembled = self.validator.validate_table(events)
-        self.assertEqual([issue["code"] for issue in assembled], ["TEMPORAL_TAG_ERROR"])
-        self.assertEqual(assembled[0]["ec_row"], 0)
-        self.assertEqual(self.validator.validate_table(events, assemble=False), [])
+        for assemble in (ASSEMBLE_EVENTS, ASSEMBLE_ALL):
+            assembled = self.validator.validate_table(events, assemble=assemble)
+            self.assertEqual([issue["code"] for issue in assembled], ["TEMPORAL_TAG_ERROR"], assemble)
+            self.assertEqual(assembled[0]["ec_row"], 0)
+        self.assertEqual(self.validator.validate_table(events), [])  # NO_ASSEMBLY is the default
 
     def test_validate_table_within_row_checks_need_assembly(self):
         """Test that a tag repeated between the HED column and the categorical HED of the same row needs assembly."""
         table = self._categorical_table("trials", ["a", "b"], ["a", "b"], ["Sensory-event", "Green"])
         table.add_column(name="HED", description="HED", col_cls=HedTags, data=["Sensory-event", "Red"])
 
-        assembled = self.validator.validate_table(table)
+        assembled = self.validator.validate_table(table, assemble=ASSEMBLE_ALL)
         self.assertEqual([(issue["code"], issue["ec_row"]) for issue in assembled], [("TAG_EXPRESSION_REPEATED", 0)])
-        self.assertEqual(self.validator.validate_table(table, assemble=False), [])
+        self.assertEqual(self.validator.validate_table(table), [])  # NO_ASSEMBLY is the default
+        # The table has no onset column, so ASSEMBLE_EVENTS leaves it column by column.
+        self.assertEqual(self.validator.validate_table(table, assemble=ASSEMBLE_EVENTS), [])
 
     def test_validate_table_sidecar_warnings_reported_once(self):
         """Test that a categorical-level warning is reported once per level, used or unused, in both modes."""
@@ -294,7 +297,7 @@ class TestValidateTable(unittest.TestCase):
             "trials", ["a", "a", "b"], ["a", "b", "c"], ["Item/Extended-a", "Sensory-event", "Item/Extended-c"]
         )
 
-        for assemble in (True, False):
+        for assemble in (ASSEMBLE_ALL, NO_ASSEMBLY):
             issues = self.validator.validate_table(table, ErrorHandler(check_for_warnings=True), assemble=assemble)
             self.assertEqual(
                 sorted((i["code"], i["ec_sidecarKeyName"]) for i in issues),
@@ -325,7 +328,7 @@ class TestValidateTable(unittest.TestCase):
         nwbfile.add_acquisition(first)
         nwbfile.add_acquisition(second)
 
-        for assemble in (True, False):
+        for assemble in (ASSEMBLE_ALL, NO_ASSEMBLY):
             from_file = self.validator.validate_file(nwbfile, assemble=assemble)
             per_table = self.validator.validate_table(first, assemble=assemble) + self.validator.validate_table(
                 second, assemble=assemble
@@ -348,7 +351,7 @@ class TestValidateTable(unittest.TestCase):
 
 
 class TestValidateTableNoAssembly(unittest.TestCase):
-    """Test class for validate_table(assemble=False): each distinct annotation once, no row assembly."""
+    """Test class for validate_table(assemble=NO_ASSEMBLY): each distinct annotation once, no row assembly."""
 
     def setUp(self):
         self.validator = HedNWBValidator(HedLabMetaData(hed_schema_version="8.5.0"))
@@ -358,7 +361,7 @@ class TestValidateTableNoAssembly(unittest.TestCase):
         hed = ["InvalidTagXYZ", "Sensory-event", "InvalidTagXYZ", "n/a", "InvalidTagXYZ", ""]
         table = DynamicTable(name="events", description="d", columns=[HedTags(data=hed)])
 
-        collapsed = self.validator.validate_table(table, assemble=False)
+        collapsed = self.validator.validate_table(table, assemble=NO_ASSEMBLY)
         self.assertEqual(len(collapsed), 1)
         self.assertEqual(collapsed[0]["code"], "TAG_INVALID")
         self.assertEqual(collapsed[0]["ec_column"], "HED")
@@ -383,7 +386,7 @@ class TestValidateTableNoAssembly(unittest.TestCase):
         meanings.add_column(name="HED", description="h", col_cls=HedTags, data=["Sensory-event", "Green"])
         table.add_meanings_table(meanings)
 
-        for assemble in (True, False):
+        for assemble in (ASSEMBLE_ALL, NO_ASSEMBLY):
             issues = self.validator.validate_table(table, ErrorHandler(check_for_warnings=True), assemble=assemble)
             self.assertEqual([issue["code"] for issue in issues], ["SIDECAR_KEY_MISSING"], f"assemble={assemble}")
             self.assertEqual(issues[0]["ec_column"], "condition")
@@ -393,8 +396,118 @@ class TestValidateTableNoAssembly(unittest.TestCase):
     def test_printable_issue_string_accepts_row_count(self):
         """Test that the extra row_count key does not break hedtools' issue printing."""
         table = DynamicTable(name="events", description="d", columns=[HedTags(data=["InvalidTagXYZ"] * 3)])
-        issues = self.validator.validate_table(table, assemble=False)
+        issues = self.validator.validate_table(table, assemble=NO_ASSEMBLY)
         self.assertIn("Errors in table 'events'", get_printable_issue_string(issues))
+
+
+class TestAssemblyModes(unittest.TestCase):
+    """Test the three values of assemble: NO_ASSEMBLY, ASSEMBLE_EVENTS (tables with an onset column), ASSEMBLE_ALL."""
+
+    def setUp(self):
+        self.hed_metadata = HedLabMetaData(hed_schema_version="8.5.0", definitions="(Definition/Blink, (Blink))")
+        self.validator = HedNWBValidator(self.hed_metadata)
+
+    @staticmethod
+    def _events():
+        """An EventsTable whose first row has an Offset without its Onset: an error only when the rows are joined."""
+        events_df = pd.DataFrame({"onset": [1.0, 2.0], "HED": ["(Def/Blink, Offset)", "Sensory-event"]})
+        return get_events_table("events", "Events", events_df, {"categorical": {}, "value": {}})
+
+    @staticmethod
+    def _trials():
+        """The trials table of issue #211: two value columns whose templates share tags. A row is not one event,
+        so the shared tags are an error (TAG_EXPRESSION_REPEATED) only when the row is joined."""
+        return DynamicTable(
+            name="trials",
+            description="Trials",
+            columns=[
+                HedValueVector(
+                    name="target_time",
+                    description="Target onset",
+                    data=[1.5, 3.5],
+                    hed="Sensory-event, Visual-presentation, Cue, Time-value/# s",
+                ),
+                HedValueVector(
+                    name="reward_time",
+                    description="Reward onset",
+                    data=[2.0, 4.0],
+                    hed="Sensory-event, Gustatory-presentation, Reward, Time-value/# s",
+                ),
+            ],
+        )
+
+    def _nwbfile(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from pynwb import NWBFile
+
+        nwbfile = NWBFile(
+            session_description="Assembly modes",
+            identifier="assembly_modes",
+            session_start_time=datetime(2024, 1, 1, tzinfo=ZoneInfo("US/Pacific")),
+        )
+        nwbfile.add_lab_meta_data(self.hed_metadata)
+        nwbfile.add_acquisition(self._events())
+        nwbfile.add_acquisition(self._trials())
+        return nwbfile
+
+    @staticmethod
+    def _by_table(issues):
+        return sorted({(issue["ec_table_name"], issue["code"]) for issue in issues})
+
+    def test_constants_are_the_strings(self):
+        """Test that the exported constants are the strings the argument takes."""
+        self.assertEqual(
+            (NO_ASSEMBLY, ASSEMBLE_EVENTS, ASSEMBLE_ALL), ("no_assembly", "assemble_events", "assemble_all")
+        )
+        self.assertTrue({"NO_ASSEMBLY", "ASSEMBLE_EVENTS", "ASSEMBLE_ALL"} <= set(hed_nwb_validator.__all__))
+
+    def test_validate_file_each_mode(self):
+        """Test a file with an EventsTable and a trials table under each mode."""
+        nwbfile = self._nwbfile()
+        expected = {
+            NO_ASSEMBLY: [],
+            ASSEMBLE_EVENTS: [("events", "TEMPORAL_TAG_ERROR")],
+            ASSEMBLE_ALL: [("events", "TEMPORAL_TAG_ERROR"), ("trials", "TAG_EXPRESSION_REPEATED")],
+        }
+        for assemble, tables in expected.items():
+            with self.subTest(assemble=assemble):
+                self.assertEqual(self._by_table(self.validator.validate_file(nwbfile, assemble=assemble)), tables)
+        self.assertEqual(self.validator.validate_file(nwbfile), [])  # NO_ASSEMBLY is the default
+
+    def test_validate_table_trials_of_issue_211(self):
+        """Test that the trials table of issue #211 passes unless every table is assembled."""
+        trials = self._trials()
+        self.assertEqual(self.validator.validate_table(trials), [])
+        self.assertEqual(self.validator.validate_table(trials, assemble=ASSEMBLE_EVENTS), [])
+        codes = {issue["code"] for issue in self.validator.validate_table(trials, assemble=ASSEMBLE_ALL)}
+        self.assertEqual(codes, {"TAG_EXPRESSION_REPEATED"})
+
+    def test_assemble_events_uses_the_bids_onset_name(self):
+        """Test that ASSEMBLE_EVENTS joins a plain DynamicTable with a column named onset, as an EventsTable."""
+        table = DynamicTable(
+            name="timeline",
+            description="A plain table with an onset column",
+            columns=[
+                VectorData(name="onset", description="Onsets", data=[1.0, 2.0]),
+                HedTags(data=["(Def/Blink, Offset)", "Sensory-event"]),
+            ],
+        )
+        codes = [issue["code"] for issue in self.validator.validate_table(table, assemble=ASSEMBLE_EVENTS)]
+        self.assertEqual(codes, ["TEMPORAL_TAG_ERROR"])
+        self.assertEqual(self.validator.validate_table(table), [])
+
+    def test_invalid_modes_raise(self):
+        """Test that True, False, and any value other than the three strings raise ValueError."""
+        nwbfile = self._nwbfile()
+        trials = nwbfile.acquisition["trials"]
+        for assemble in (True, False, None, 1, "assemble", "ASSEMBLE_ALL", ""):
+            with self.subTest(assemble=assemble):
+                with self.assertRaisesRegex(ValueError, "assemble must be one of 'no_assembly'"):
+                    self.validator.validate_table(trials, assemble=assemble)
+                with self.assertRaisesRegex(ValueError, "assemble must be one of 'no_assembly'"):
+                    self.validator.validate_file(nwbfile, assemble=assemble)
 
 
 class TestStructuralRules(unittest.TestCase):
@@ -485,7 +598,7 @@ class TestStructuralRules(unittest.TestCase):
         hedtools reports the repeat through the column source, which gives the BIDS names (timestamp as onset).
         """
         table = self._table_with_onset_clash(TimestampVectorData)
-        for assemble in (True, False):
+        for assemble in (ASSEMBLE_ALL, NO_ASSEMBLY):
             issues = self.validator.validate_table(table, assemble=assemble)
             self.assertEqual([issue["code"] for issue in issues], ["TABULAR_INVALID"])
             self.assertEqual(issues[0]["ec_table_name"], "events")
@@ -540,7 +653,7 @@ class TestColumnNameAndValueRules(unittest.TestCase):
     def setUp(self):
         self.validator = HedNWBValidator(HedLabMetaData(hed_schema_version="8.5.0"))
 
-    def _codes(self, table, assemble=True):
+    def _codes(self, table, assemble=ASSEMBLE_ALL):
         return [issue["code"] for issue in self.validator.validate_table(table, assemble=assemble)]
 
     @staticmethod
@@ -565,7 +678,7 @@ class TestColumnNameAndValueRules(unittest.TestCase):
         """Test that a padded or a blank column name is TABULAR_INVALID in both modes."""
         for name in ("trial ", " trial", ""):
             table = self._table(VectorData(name=name, description="c", data=["a"]), HedTags(data=["Red"]))
-            for assemble in (True, False):
+            for assemble in (ASSEMBLE_ALL, NO_ASSEMBLY):
                 with self.subTest(name=name, assemble=assemble):
                     self.assertEqual(self._codes(table, assemble), ["TABULAR_INVALID"])
 
@@ -697,7 +810,7 @@ class TestDynamicTableSource(unittest.TestCase):
         with patch.object(
             hed_nwb_validator, "_distinct_values", side_effect=hed_nwb_validator._distinct_values
         ) as reads:
-            issues = self.validator.validate_table(table, assemble=False)
+            issues = self.validator.validate_table(table, assemble=NO_ASSEMBLY)
 
         self.assertEqual(reads.call_count, 1)
         # The group-level pass did run on the same strings: Onset without its Def
@@ -767,7 +880,7 @@ class TestValueVectorCheck(unittest.TestCase):
         table = self._table(column, hed=("Sensory-event",))
         unreadable = PropertyMock(return_value=_UnreadableData(dtype, 3))
         with patch.object(HedValueVector, "data", unreadable):
-            issues = self.validator.validate_table(table, assemble=False)
+            issues = self.validator.validate_table(table, assemble=NO_ASSEMBLY)
         self.assertEqual(issues, [], f"{dtype} under {hed}")
         self.assertGreater(unreadable.call_count, 0)  # the dtype was looked at
 
@@ -784,7 +897,7 @@ class TestValueVectorCheck(unittest.TestCase):
         column = HedValueVector(
             name="age", description="d", data=np.array([1.0, float("inf"), float("nan")]), hed="Age/# s"
         )
-        for assemble in (True, False):
+        for assemble in (ASSEMBLE_ALL, NO_ASSEMBLY):
             issues = self.validator.validate_table(self._table(column, hed=("Sensory-event",)), assemble=assemble)
             self.assertEqual([(i["code"], i["ec_column"], i["ec_row"]) for i in issues], [("VALUE_INVALID", "age", 1)])
 
@@ -811,7 +924,7 @@ class TestValueVectorCheck(unittest.TestCase):
     def test_value_error_stops_the_table(self):
         """Test that a value error is reported and the HED column's own errors are not, in both modes."""
         column = HedValueVector(name="age", description="d", data=["1.5", "x"], hed="Age/# s")
-        for assemble in (True, False):
+        for assemble in (ASSEMBLE_ALL, NO_ASSEMBLY):
             issues = self.validator.validate_table(self._table(column), assemble=assemble)
             self.assertEqual([issue["code"] for issue in issues], ["VALUE_INVALID"], f"assemble={assemble}")
 
@@ -861,13 +974,13 @@ class TestValueVectorCheck(unittest.TestCase):
         meanings.add_column(name="HED", description="h", col_cls=HedTags, data=["Sensory-event", "Agent-action"])
         table.add_meanings_table(meanings)
 
-        for assemble in (True, False):
+        for assemble in (ASSEMBLE_ALL, NO_ASSEMBLY):
             issues = self.validator.validate_table(table, assemble=assemble)
             self.assertEqual(self._summary(issues), [("VALUE_INVALID", "rt", 1, 1)], f"assemble={assemble}")
             self.assertIn("Age/x s", issues[0]["message"])
 
         table["rt"].data[1] = "0.7"
-        for assemble in (True, False):
+        for assemble in (ASSEMBLE_ALL, NO_ASSEMBLY):
             self.assertEqual(self.validator.validate_table(table, assemble=assemble), [], f"assemble={assemble}")
 
     def test_validate_value_vector_helper_matches_the_table_check(self):
@@ -906,7 +1019,7 @@ class TestValueVectorCheck(unittest.TestCase):
             for value, code in cases:
                 column = HedValueVector(name="pv", description="p", data=["ok", value, value], hed="Parameter-value/#")
                 table = DynamicTable(name="trials", description="d", columns=[column])
-                for assemble in (True, False):
+                for assemble in (ASSEMBLE_ALL, NO_ASSEMBLY):
                     issues = validator.validate_table(table, assemble=assemble)
                     self.assertEqual(self._summary(issues), [(code, "pv", 1, 2)], f"{value!r} assemble={assemble}")
                 self.assertEqual(self._summary(validator.validate_value_vector(column)), [(code, "pv", 1, 2)], value)
@@ -922,7 +1035,7 @@ class TestValueVectorCheck(unittest.TestCase):
         table = self._table(column, hed=("Sensory-event",))
         self.assertEqual(
             self._summary(self.validator.validate_table(table)),
-            self._summary(self.validator.validate_table(table, assemble=False)),
+            self._summary(self.validator.validate_table(table, assemble=NO_ASSEMBLY)),
         )
 
 
@@ -982,8 +1095,8 @@ class TestValidateEventsTable(unittest.TestCase):
         self.assertEqual(error_handler.error_context, [])
 
     def test_validate_events_no_assembly(self):
-        """Test validate_table(assemble=False) on an EventsTable reports the three distinct bad cells."""
-        issues = self.validator.validate_table(self.invalid_events_table, assemble=False)
+        """Test validate_table(assemble=NO_ASSEMBLY) on an EventsTable reports the three distinct bad cells."""
+        issues = self.validator.validate_table(self.invalid_events_table, assemble=NO_ASSEMBLY)
         self.assertEqual(sorted(issue["ec_row"] for issue in issues), [0, 1, 2])
         self.assertTrue(all(issue["row_count"] == 1 for issue in issues))
 
@@ -1920,9 +2033,9 @@ class TestValidateFile(unittest.TestCase):
         self.assertEqual(len(issues), 0, f"Expected no issues but got: {issues}")
 
     def test_validate_file_validates_eventstable_categorical(self):
-        """Categorical HED in an EventsTable is validated via the table's assembled sidecar.
+        """Categorical HED in an EventsTable is validated via the table's sidecar.
 
-        validate_file does assembled (BIDS-style) validation of the EventsTable: the categorical
+        validate_file with ASSEMBLE_EVENTS does assembled (BIDS-style) validation of the EventsTable: the categorical
         column's per-level HED (from its MeaningsTable) is folded into the sidecar and validated, so
         an invalid categorical tag is attributed to the parent table and its categorical column. The
         MeaningsTable is not validated on its own.
@@ -1942,7 +2055,7 @@ class TestValidateFile(unittest.TestCase):
         )
         self.nwbfile.add_acquisition(events_table)
 
-        issues = self.validator.validate_file(self.nwbfile)
+        issues = self.validator.validate_file(self.nwbfile, assemble=ASSEMBLE_EVENTS)
         # The bad categorical HED is a sidecar-level error, so validation of the table stops after the
         # sidecar step and the issue names the table, the categorical column, and the value; it is not
         # repeated for the rows that use the value.
@@ -1957,9 +2070,9 @@ class TestValidateFile(unittest.TestCase):
     def test_validate_file_validates_plain_table_categorical(self):
         """Categorical HED on a non-EventsTable DynamicTable is validated the same (assembled) way.
 
-        A plain DynamicTable is also assembled and validated via TabularInput (non-timeline, since it
-        has no onset column), so its categorical HED is checked and attributed to the table and its
-        categorical column.
+        With ASSEMBLE_ALL a plain DynamicTable is also assembled and validated via TabularInput
+        (non-timeline, since it has no onset column), so its categorical HED is checked and attributed to
+        the table and its categorical column.
         """
         from hdmf.common import MeaningsTable
 
@@ -1977,7 +2090,7 @@ class TestValidateFile(unittest.TestCase):
         table.add_meanings_table(meanings)
         self.nwbfile.add_acquisition(table)
 
-        issues = self.validator.validate_file(self.nwbfile)
+        issues = self.validator.validate_file(self.nwbfile, assemble=ASSEMBLE_ALL)
         bad = [i for i in issues if i.get("code") == "TAG_INVALID"]
         self.assertEqual(len(bad), 1, f"expected one TAG_INVALID issue, got {len(bad)}: {issues}")
         self.assertEqual(bad[0].get("ec_table_name"), "trials")
@@ -2073,7 +2186,7 @@ class TestValidateFile(unittest.TestCase):
         self.assertEqual(issues[0]["ec_filename"], self.nwbfile.identifier)
 
     def test_validate_file_value_column_error_in_plain_table(self):
-        """A HedValueVector value column in a non-EventsTable table is validated (assembled)."""
+        """A HedValueVector value column in a non-EventsTable table is validated (ASSEMBLE_ALL)."""
         table = DynamicTable(
             name="trials",
             description="Trials with a value column",
@@ -2089,13 +2202,13 @@ class TestValidateFile(unittest.TestCase):
         )
         self.nwbfile.add_acquisition(table)
 
-        issues = self.validator.validate_file(self.nwbfile)
+        issues = self.validator.validate_file(self.nwbfile, assemble=ASSEMBLE_ALL)
         bad = [i for i in issues if i.get("code") == "TAG_INVALID"]
         self.assertGreaterEqual(len(bad), 1, f"expected the invalid value template to be caught: {issues}")
         self.assertEqual(bad[0].get("ec_filename"), self.nwbfile.identifier)
 
     def test_validate_file_valid_eventstable_timeline(self):
-        """An EventsTable (time-anchored) with valid HED validates with no errors (assembled)."""
+        """An EventsTable (time-anchored) with valid HED validates with no errors (ASSEMBLE_EVENTS)."""
         events_df = pd.DataFrame({"onset": [1.0, 2.0], "HED": ["Sensory-event", "Agent-action"]})
         events_table = get_events_table(
             name="events", description="Valid events", df=events_df, meanings={"categorical": {}, "value": {}}
@@ -2104,7 +2217,7 @@ class TestValidateFile(unittest.TestCase):
         self.assertIn("timestamp", events_table.colnames)
         self.nwbfile.add_acquisition(events_table)
 
-        issues = self.validator.validate_file(self.nwbfile)
+        issues = self.validator.validate_file(self.nwbfile, assemble=ASSEMBLE_EVENTS)
         errors = [i for i in issues if i.get("severity", 0) == 1]
         self.assertEqual(len(errors), 0, f"unexpected errors for valid EventsTable: {errors}")
 
@@ -2567,11 +2680,12 @@ class TestValidateNonStringCategorical(unittest.TestCase):
         return nwbfile
 
     def _summaries_in_memory_and_from_disk(self, values, level_hed):
-        """Validate the table in memory and read back from a file, with warnings, and summarize both."""
+        """Validate the table in memory and read back from a file, with warnings and the rows assembled (the
+        table has no onset column), and summarize both."""
         from pynwb import NWBHDF5IO
 
         def summary(table):
-            issues = self.validator.validate_table(table, ErrorHandler(check_for_warnings=True))
+            issues = self.validator.validate_table(table, ErrorHandler(check_for_warnings=True), ASSEMBLE_ALL)
             return [(issue["code"], issue.get("ec_row")) for issue in issues]
 
         nwbfile = self._nwbfile(values, level_hed)
@@ -2637,14 +2751,14 @@ class TestHedDurationVectorValidation(unittest.TestCase):
     def test_valid_durations(self):
         """Test that valid durations, NaN included, give no issues in either mode."""
         events = self._events([0.5, float("nan"), 1.0])
-        for assemble in (True, False):
+        for assemble in (ASSEMBLE_ALL, NO_ASSEMBLY):
             with self.subTest(assemble=assemble):
                 self.assertEqual(self.validator.validate_table(events, assemble=assemble), [])
 
     def test_infinite_duration_is_value_invalid(self):
         """Test rule R7: an infinite duration fails the numeric value class, at its row, in both modes."""
         events = self._events([0.5, float("inf"), float("inf")])
-        for assemble in (True, False):
+        for assemble in (ASSEMBLE_ALL, NO_ASSEMBLY):
             with self.subTest(assemble=assemble):
                 issues = self.validator.validate_table(events, assemble=assemble)
                 self.assertEqual(self._summary(issues), [("VALUE_INVALID", 1, 2)])

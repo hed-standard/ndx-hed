@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from hed.errors import ErrorHandler, SchemaWarnings, get_printable_issue_string
 from hed.schema import hed_cache, hed_schema_io
 
-from ndx_hed.utils.hed_nwb_validator import HedNWBValidator
+from ndx_hed.utils.hed_nwb_validator import ASSEMBLE_ALL, HedNWBValidator
 
 from .nwb_case_builder import (
     SCHEMA_LOAD_PREFIX,
@@ -233,7 +233,9 @@ def _run_case(record, kind, expected, index, case):
     try:
         nwbfile = build_nwbfile(metadata, table)
         error_handler = ErrorHandler(check_for_warnings=bool(record.get("warning", False)))
-        issues = HedNWBValidator(metadata).validate_file(nwbfile, error_handler)
+        # The hed-tests cases expect each row's HED joined and validated as a whole, as hedtools does for
+        # a BIDS file, whatever the table; the default validates each column on its own.
+        issues = HedNWBValidator(metadata).validate_file(nwbfile, error_handler, assemble=ASSEMBLE_ALL)
     except Exception:  # noqa: BLE001
         return FAILED, "validate_file raised:\n" + traceback.format_exc()
     issues = [issue for issue in issues if issue["code"] != SchemaWarnings.SCHEMA_PRERELEASE_VERSION_USED]

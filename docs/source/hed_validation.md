@@ -66,12 +66,23 @@ HED is not validated only tag-by-tag. Its meaning depends on the other HED in th
 3. The table's column metadata becomes a BIDS sidecar dict with `get_json_hed_dict`: the `HedValueVector` templates, the categorical `Levels` and `HED` of each MeaningsTable, and the definitions of the `HedLabMetaData` under the `definitions` key. No table data is read.
 4. hedtools' staged tabular validation (`SpreadsheetValidator.validate`) runs once on the table, through a column source (hedtools' `ColumnSource` protocol) that answers with the column names and with the distinct values of one column at a time, so a column is read only when a stage needs it and never cell by cell. A `TimestampVectorData` column is named `onset`, as `get_bids_dataframe` names it. Each stage stops on an error; warnings do not stop.
    - The column names (a repeated, padded, or blank name, `TABULAR_INVALID`), from the names alone; no data is read.
+
    - The sidecar, with hedtools' sidecar validator. Only this stage performs the brace-structure and column-reference checks (self, nested, invalid, or malformed `{column}` references) and validates the HED of every categorical level, used or not. A sidecar-level error would be repeated on every row that uses it, and the row annotations assembled from it cannot be trusted.
+
    - The column values. First, in every categorical column and `HedValueVector`, each distinct value with leading or trailing whitespace (`TABULAR_INVALID`); the other values then go on to the checks that follow. Rule R7 on every `HedValueVector` column: each distinct value is checked as the template's `#` tag with the value in place, then the substituted tag is parsed for the basic syntax checks. A column whose dtype settles the question is not read: a numeric column passes `textClass`, an integer column passes `numericClass` and `nameClass`, and a float column under `numericClass` is scanned once for infinities, which are not numeric values. Each categorical column's distinct values are checked against the levels of its MeaningsTable (`SIDECAR_KEY_MISSING`, a warning).
+
    - The `HED` column: each distinct string once, with the basic (single-string) checks.
-   - The assembly gate:
-     - `assemble=True` (the default): the whole table is read into a BIDS dataframe with `get_bids_dataframe` (a `TimestampVectorData` column becomes `onset`; missing cells become `n/a`), only now, and hedtools assembles each row's HED from its `HED` cell, its categorical HED, and its value templates and validates the row as a whole. If the table has an `onset` column it is a timeline and HED's temporal constructs (onset, offset, duration, delay scopes that span rows) are validated over the rows in time order; otherwise each row is validated on its own.
-     - `assemble=False`: the table is never converted to a dataframe. Instead the group-level checks run on each distinct `HED` string by itself (an `Onset` without its `Def`, a tag repeated within the cell, an empty group); the required-tag check, which needs every tag of the row, waits for assembly. Nothing that needs the other tags of a row or the other rows is checked: a tag repeated between the `HED` column and a categorical annotation, or an `Offset` without its `Onset`, is reported only with assembly.
+
+   - The assembly gate. The `assemble` argument of `validate_table` and `validate_file` takes one of three strings, also exported as constants from `ndx_hed.utils.hed_nwb_validator`:
+
+     - `"no_assembly"` (`NO_ASSEMBLY`, the default): no table is assembled.
+     - `"assemble_events"` (`ASSEMBLE_EVENTS`): a table is assembled only if it has an `onset` column by its BIDS name (a `TimestampVectorData` named `timestamp`, as every `EventsTable` has, or a column named `onset`). Its rows are events; the rows of a trials or units table are not, and annotations in different columns of such a row may describe different events, so joining them would report a tag repeated between columns as an error.
+     - `"assemble_all"` (`ASSEMBLE_ALL`): every table is assembled.
+
+     `True`, `False`, and any other value raise `ValueError`. What happens to one table:
+
+     - Assembled: the whole table is read into a BIDS dataframe with `get_bids_dataframe` (a `TimestampVectorData` column becomes `onset`; missing cells become `n/a`), only now, and hedtools assembles each row's HED from its `HED` cell, its categorical HED, and its value templates and validates the row as a whole. If the table has an `onset` column it is a timeline and HED's temporal constructs (onset, offset, duration, delay scopes that span rows) are validated over the rows in time order; otherwise each row is validated on its own.
+     - Not assembled: the table is never converted to a dataframe. Instead the group-level checks run on each distinct `HED` string by itself (an `Onset` without its `Def`, a tag repeated within the cell, an empty group); the required-tag check, which needs every tag of the row, waits for assembly. Nothing that needs the other tags of a row or the other rows is checked: a tag repeated between the `HED` column and a categorical annotation, or an `Offset` without its `Onset`, is reported only with assembly.
 
 ### Where an issue points
 
@@ -85,14 +96,16 @@ Every issue carries the table name in `ec_table_name`; through `validate_file` i
 
 ### Using the table validator from nwbinspector
 
-An inspector check receives one object. For a `DynamicTable` it finds the schema through the file and validates the table without assembly:
+An inspector check receives one object. For a `DynamicTable` it finds the schema through the file and validates the table, here without assembly (the default):
 
 ```python
 nwbfile = table.get_ancestor(data_type="NWBFile")
 hed_metadata = nwbfile.lab_meta_data.get("hed_schema") if nwbfile is not None else None
 if isinstance(hed_metadata, HedLabMetaData):
-    issues = HedNWBValidator(hed_metadata).validate_table(table, assemble=False)
+    issues = HedNWBValidator(hed_metadata).validate_table(table)
 ```
+
+Passing `assemble=ASSEMBLE_EVENTS` adds the row and temporal checks for an `EventsTable` and leaves every other table column by column.
 
 Constructing a validator per table costs two attribute reads; the schema was loaded when the `HedLabMetaData` was built.
 
@@ -102,17 +115,17 @@ Constructing a validator per table costs two attribute reads; the schema was loa
 
 ## Public API summary
 
-| Function                                                    | Direction / purpose                                                                                                                  |
-| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `extract_meanings(sidecar)`                                 | BIDS sidecar to a meanings dictionary.                                                                                               |
-| `get_events_table(name, description, df, meanings)`         | BIDS dataframe plus meanings to an `EventsTable`; an annotated `duration` becomes a `HedDurationVector`.                             |
-| `get_bids_tabular(table, hed_metadata=None)`                | Any `DynamicTable` to a BIDS `(dataframe, sidecar)` pair: `get_bids_dataframe` plus `get_json_hed_dict`. Formerly `get_bids_events`. |
-| `get_bids_dataframe(table)`                                 | Any `DynamicTable` to its BIDS dataframe (`onset`, missing cells as `n/a`); reads every column.                                      |
-| `get_json_hed_dict(table, hed_metadata=None)`               | Any `DynamicTable` to just its BIDS JSON sidecar dict (no dataframe, no pandas, no table data read).                                 |
-| `get_levels_and_hed(meanings_table)`                        | A `MeaningsTable` to its `(Levels, HED)` sidecar dictionaries.                                                                       |
-| `HedNWBValidator.validate_file(nwbfile, assemble=True)`     | Metadata check, then `validate_table` on every table in the file.                                                                    |
-| `HedNWBValidator.validate_table(table, assemble=True)`      | Structural rules, sidecar, value classes, then assembled (row and temporal) validation, or with `assemble=False` cell by cell.       |
-| `HedNWBValidator.validate_vector` / `validate_value_vector` | One column in isolation.                                                                                                             |
+| Function                                                         | Direction / purpose                                                                                                                                                                                                      |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `extract_meanings(sidecar)`                                      | BIDS sidecar to a meanings dictionary.                                                                                                                                                                                   |
+| `get_events_table(name, description, df, meanings)`              | BIDS dataframe plus meanings to an `EventsTable`; an annotated `duration` becomes a `HedDurationVector`.                                                                                                                 |
+| `get_bids_tabular(table, hed_metadata=None)`                     | Any `DynamicTable` to a BIDS `(dataframe, sidecar)` pair: `get_bids_dataframe` plus `get_json_hed_dict`. Formerly `get_bids_events`.                                                                                     |
+| `get_bids_dataframe(table)`                                      | Any `DynamicTable` to its BIDS dataframe (`onset`, missing cells as `n/a`); reads every column.                                                                                                                          |
+| `get_json_hed_dict(table, hed_metadata=None)`                    | Any `DynamicTable` to just its BIDS JSON sidecar dict (no dataframe, no pandas, no table data read).                                                                                                                     |
+| `get_levels_and_hed(meanings_table)`                             | A `MeaningsTable` to its `(Levels, HED)` sidecar dictionaries.                                                                                                                                                           |
+| `HedNWBValidator.validate_file(nwbfile, assemble="no_assembly")` | Metadata check, then `validate_table` on every table in the file.                                                                                                                                                        |
+| `HedNWBValidator.validate_table(table, assemble="no_assembly")`  | Structural rules, sidecar, value classes, the `HED` column; the default stops there. Assembled (row and temporal) validation only with `"assemble_all"`, or with `"assemble_events"` for a table with an `onset` column. |
+| `HedNWBValidator.validate_vector` / `validate_value_vector`      | One column in isolation.                                                                                                                                                                                                 |
 
 ### Definitions in the exported sidecar
 
