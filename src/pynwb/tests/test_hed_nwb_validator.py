@@ -2176,16 +2176,16 @@ class TestValidateFile(unittest.TestCase):
     def test_validate_file_sidecar_warning_does_not_stop(self):
         """A sidecar warning alone does not stop validation; row-level errors are still reported."""
         row_hed = ["Sensory-event", "InvalidRowTag", "Sensory-event", "Sensory-event"]
-        # 'sensory-event' is valid but produces a STYLE_WARNING (case) when warnings are checked
+        # 'Item/Extended-thing' is valid but produces a TAG_EXTENDED warning when warnings are checked
         table = self._categorical_table(
-            "trials", 4, level_hed={"a": "sensory-event", "b": "Agent-action"}, row_hed=row_hed
+            "trials", 4, level_hed={"a": "Item/Extended-thing", "b": "Agent-action"}, row_hed=row_hed
         )
         self.nwbfile.add_acquisition(table)
 
         issues = self.validator.validate_file(self.nwbfile, ErrorHandler(check_for_warnings=True))
 
         codes = {issue.get("code") for issue in issues}
-        self.assertIn("STYLE_WARNING", codes, f"expected the sidecar warning to be reported: {issues}")
+        self.assertIn("TAG_EXTENDED", codes, f"expected the sidecar warning to be reported: {issues}")
         row_errors = [issue for issue in issues if issue.get("code") == "TAG_INVALID"]
         self.assertEqual(len(row_errors), 1, f"expected the row-level error to be reported: {issues}")
         self.assertIn("ec_row", row_errors[0])
